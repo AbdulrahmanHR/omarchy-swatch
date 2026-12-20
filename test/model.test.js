@@ -143,3 +143,30 @@ assert.deepEqual(Model.browse(searchCollection, 'last', 'stock', true).map(t => 
 assert.deepEqual(Model.browse(searchCollection, '', 'dark', true).map(t => t.name), ['tokyo-night'])
 assert.deepEqual(Model.browse(searchCollection, 'tokyo', 'light', false)[0].backgrounds, ['/b/2.jpg'])
 assert.deepEqual(Model.browse(searchCollection, '', 'light', true), [])
+
+// Favorite backgrounds narrow the column, never to nothing; hidden stays hidden.
+const starPrefs = { favorites: [], hidden: { gruvbox: ['theme:3.jpg'] }, favoriteBackgrounds: { gruvbox: ['theme:2.jpg', 'theme:3.jpg'] } }
+assert.equal(Model.isFavoriteBackground(starPrefs, 'gruvbox', '/b/2.jpg'), true)
+assert.equal(Model.isFavoriteBackground(starPrefs, 'gruvbox', '/home/u/.config/omarchy/backgrounds/gruvbox/2.jpg'), false)
+assert.equal(Model.isFavoriteBackground({hidden: {}}, 'gruvbox', '/b/2.jpg'), false)   // version 1 shape
+assert.equal(Model.isFavoriteBackground(starPrefs, 'constructor', '/b/2.jpg'), false)
+const starOnly = Model.curate([V], starPrefs, false, false, true)[0]
+assert.deepEqual(starOnly.backgrounds, ['/b/2.jpg'])
+assert.deepEqual(starOnly.bgVideoKeys, ['2222222222222222'])
+assert.equal(starOnly.favoriteBackgroundsOnly, true)
+assert.equal(starOnly.hiddenCount, 1)
+const starRevealed = Model.curate([V], starPrefs, false, true, true)[0]
+assert.deepEqual(starRevealed.backgrounds, ['/b/2.jpg', '/b/3.jpg'])
+assert.deepEqual(Model.curate([V], starPrefs, false, false, false)[0].backgrounds, ['/b/1.jpg', '/b/2.jpg'])
+// Only hidden favorites, or none at all: the full visible list, unflagged.
+const hiddenStar = { favorites: [], hidden: { gruvbox: ['theme:2.jpg'] }, favoriteBackgrounds: { gruvbox: ['theme:2.jpg'] } }
+const fallback = Model.curate([V], hiddenStar, false, false, true)[0]
+assert.deepEqual(fallback.backgrounds, ['/b/1.jpg', '/b/3.jpg'])
+assert.equal(fallback.favoriteBackgroundsOnly, undefined)
+const noStars = Model.curate([V], { favorites: [], hidden: {}, favoriteBackgrounds: {} }, false, false, true)[0]
+assert.deepEqual(noStars.backgrounds, V.backgrounds)
+assert.equal(noStars.favoriteBackgroundsOnly, undefined)
+// Theme favorites are untouched by the background filter.
+assert.deepEqual(Model.curate([V, ...T], { favorites: ['gruvbox'], hidden: {}, favoriteBackgrounds: { gruvbox: ['theme:1.jpg'] } }, true, false, true).map(t => [t.name, t.backgrounds]),
+                 [['gruvbox', ['/b/1.jpg']]])
+console.log("favorite backgrounds ok")

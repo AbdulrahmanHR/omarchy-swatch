@@ -43,21 +43,25 @@ Requires `jq`, `vips` and `python3` (all ship with Omarchy). Wallpaper previews 
 | `Space` or `/` | Enter text search (or click the search field) |
 | `Enter` / double-click | Apply (`omarchy theme set`, plus `bg set` if you picked a background) |
 | `Esc` | In search: clear and return to navigation. Otherwise: cancel and revert the preview. |
+| `f` / `Ctrl+F` | Star the selected theme / toggle Favorites (navigation mode) |
+| `Shift+F` / `Ctrl+Shift+F` | Star the selected background / toggle favorite backgrounds only |
+| `Delete` / `Ctrl+Z` / `Ctrl+H` | Hide or restore a background / undo the last hide / reveal hidden backgrounds |
 
-Swatch opens in navigation mode. In search mode, letters (including `hjkl`) and spaces enter text; arrow keys still navigate results. In navigation mode, `f` stars a theme and `Ctrl+F` toggles Favorites. During search, `f` types normally and `Ctrl+F` is inactive.
+Swatch opens in navigation mode. In search mode, letters (including `hjkl`) and spaces enter text; arrow keys still navigate results. In navigation mode, `f` stars a theme, `Ctrl+F` toggles Favorites, and `Shift+F` stars the selected background. During search, `f` and `Shift+F` type normally and `Ctrl+F` is inactive; `Ctrl+Shift+F` works in both modes.
 
 Scroll the filmstrip with the wheel; click a card to select it.
 
 ## Personal collection (proof of concept)
 
 - **Favorite theme** (`f` in navigation mode) stars the selected theme. **Favorites** (`Ctrl+F` in navigation mode) toggles favorites-only browsing. A muted Favorites label inside the search field indicates that the filter is active. The star beside a theme name marks that individual theme.
+- **Favorite background** (`Shift+F` in navigation mode) stars the selected wallpaper of the selected theme; starred thumbnails carry a small star. **Favorite backgrounds only** (`Ctrl+Shift+F`) narrows the background column to each theme's starred wallpapers, and a muted Favorites label beside the column shows that it is on (the column stays visible while the filter is on). A theme with no starred wallpapers keeps its full list, and so does one whose only starred wallpapers are hidden. The filter starts off at every open, so Swatch still lands on the current background.
 - **Hide background** (`Delete`) hides the selected wallpaper in Swatch. **Undo hide** (`Ctrl+Z`) restores the last hidden wallpaper. A small, noninteractive eye-off marker at the end of the background list shows how many are hidden. It scrolls with the list. Press `Ctrl+H` to reveal or collapse hidden backgrounds. Hidden thumbnails are muted and carry an eye-off badge; select one for a full preview and press `Delete` in navigation mode to restore it.
 
-Swatch opens with Favorites enabled when the current theme is a favorite; otherwise it opens with the full collection. You can toggle Favorites freely while browsing. Typing searches all themes, temporarily bypassing Favorites. The field shows All themes while searching; clearing the search restores Favorites. Hidden-background preferences stay in effect.
+Swatch opens with Favorites enabled when the current theme is a favorite; otherwise it opens with the full collection. You can toggle Favorites freely while browsing. Typing searches all themes, temporarily bypassing Favorites. The field shows All themes while searching; clearing the search restores Favorites. Hidden-background and favorite-background preferences stay in effect. A hidden wallpaper stays hidden even when it is starred, until `Ctrl+H` reveals it.
 
 Hiding affects Swatch only: Omarchy's own background picker and cycling commands still see the original files. The last visible background cannot be hidden. If a theme update removes all remaining visible backgrounds, Swatch shows its first remaining background as a fallback, which can be restored through the same control.
 
-Favorites and hidden backgrounds survive restarts and cache clearing. They are stored in `~/.local/state/omarchy/swatch/preferences.json` (`$XDG_STATE_HOME` is honored). Background choices follow the theme slug and filename, with separate identities for theme backgrounds and user-added backgrounds; renaming a file makes it a new choice. Corrupt or unsafe preference files are refused and left untouched; the picker remains usable and reports the error. Theme files and desktop configuration are never modified by collection actions.
+Favorite themes, favorite backgrounds and hidden backgrounds survive restarts and cache clearing. They are stored in `~/.local/state/omarchy/swatch/preferences.json` (`$XDG_STATE_HOME` is honored). Background choices follow the theme slug and filename, with separate identities for theme backgrounds and user-added backgrounds; renaming a file makes it a new choice. A file written by an earlier Swatch (version 1) is read without change and upgraded to version 2 on the next choice you make. Corrupt or unsafe preference files are refused and left untouched; the picker remains usable and reports the error. Theme files and desktop configuration are never modified by collection actions.
 
 Browse additional themes at [Omarchy Themes](https://omarchythemes.com/). Theme hiding/archiving and installation inside the picker are outside this proof of concept.
 

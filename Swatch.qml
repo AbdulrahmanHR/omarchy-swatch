@@ -20,10 +20,49 @@ Item {
   property var manifest: null
   property bool opened: false            // read by shell.isPluginOpen()
 
+  // abdo: open warm-up. The overlay window's first render — scenegraph init plus
+  // the upload of every resident stage slot and masked card layer — used to land
+  // on the first open's reveal frame (~0.1–0.2 s). Once, shortly after the first
+  // index load and only while closed, the window is shown for one short beat with
+  // nothing reachable: click-through (empty input mask), no keyboard focus, no
+  // exclusive zone (exclusionMode Ignore), and the stage at 0.002 opacity — above
+  // Qt's 0.001 cull, so it is really drawn — translated off the screen, so not one
+  // pixel is painted. `opened` never moves, so no open-time side effect runs.
+  property bool warming: false
+  property bool warmed: false
+  property int warmTries: 0
+  Timer { id: warmStart; interval: 1500; onTriggered: root.beginWarm() }
+  Timer { id: warmEnd; interval: 400; onTriggered: root.endWarm() }
+  function beginWarm() {
+    if (opened || warmed || applying) return
+    // abdo: open on a cold cache the stage copy may not exist yet; warming the
+    // soft thumb would upload the wrong texture, so wait for the real one a while.
+    var slot = slots.indexOf(selectedKey)
+    var item = slot < 0 ? null : wallpapers.itemAt(slot)
+    if (selectedKey && (!item || !item.fullReady) && warmTries < 6) { warmTries += 1; warmStart.restart(); return }
+    warmed = true
+    stage.opacity = 0.002
+    warming = true
+    warmEnd.restart()
+  }
+  function endWarm() {
+    if (!warming) return
+    warming = false
+    if (!opened) stage.opacity = 0
+  }
+  // abdo: open called from open() after `opened` is set, so the window stays mapped
+  // straight through from a running warm-up into the real open.
+  function cancelWarm() {
+    warmed = true
+    warmStart.stop()
+    warmEnd.stop()
+    warming = false
+  }
+
   readonly property string home: Quickshell.env("HOME")
 
   // Index and view state.
-  property var preferences: ({version: 1, favorites: [], hidden: {}})
+  property var preferences: ({version: 2, favorites: [], hidden: {}, favoriteBackgrounds: {}})
   property bool preferencesReady: false
   property real collectionOpacity: 1
   property real collectionOffset: 0
@@ -31,6 +70,9 @@ Item {
   property bool openingIndexReady: false
   property bool openingFavoritesSettled: false
   property bool showHidden: false
+  // Narrows the background column to starred backgrounds; a theme with none
+  // keeps its full list. Off at every open, so the landing is unchanged.
+  property bool favoriteBackgroundsOnly: false
   readonly property int selectedHiddenCount: selected ? (selected.hiddenCount || 0) : 0
   readonly property int hiddenFooterHeight: selectedHiddenCount > 0 && !showHidden ? root.sp(30) : 0
   property string curationMessage: ""
@@ -38,6 +80,7 @@ Item {
   Timer { id: curationNotice; interval: 5000; onTriggered: root.curationMessage = "" }
   property var undoHide: null
   readonly property bool backgroundHidden: !!selected && Model.isHidden(preferences, selected.name, selectedBackground)
+  readonly property bool backgroundFavorite: !!selected && Model.isFavoriteBackground(preferences, selected.name, selectedBackground)
   // Stars are read from preferences, never from `rows`. Starring leaves the
   // strip holding the same themes in the same order, and replacing its model to
   // carry one flag resets the ListView to its first card for a frame before
@@ -323,14 +366,16 @@ Item {
     searching = false
     filterText = ""
     showHidden = false
+    favoriteBackgroundsOnly = false
     openingIndexReady = false
     openingFavoritesSettled = false
     // Use cached state for the first frame, then reconcile both async reads.
     favoritesOnly = preferences.favorites.indexOf(currentTheme) !== -1
-    curatedThemes = Model.curate(themes, preferences, false, showHidden)
+    curatedThemes = Model.curate(themes, preferences, false, showHidden, favoriteBackgroundsOnly)
     curationMessage = ""
     readPreferences()
     opened = true
+    cancelWarm()  // abdo: open
     // Land on the current theme from the previous open's index before asking
     // for a fresh one. selectedIndex survives close(), and indexProc is async,
     // so without this the overlay paints the last session's highlight until
@@ -389,7 +434,7 @@ Item {
         root.currentBackground = state.currentBackground
         root.openingIndexReady = true
         root.settleOpeningFavorites()
-        root.curatedThemes = Model.curate(root.themes, root.preferences, false, root.showHidden)
+        root.curatedThemes = Model.curate(root.themes, root.preferences, false, root.showHidden, root.favoriteBackgroundsOnly)
         root.rebuild(true)
         if (!refreshProc.running) refreshProc.running = true
       }
@@ -435,7 +480,11 @@ Item {
 
   function readPreferences() {
     if (preferencesProc.running) return
-    preferencesReady = false
+    // abdo: open no `preferencesReady = false` here. It only ever turns true on a
+    // successful read or write, so until the first one succeeds the reveal still
+    // waits; after that an open reveals on the last known choices and this read
+    // reconciles them a moment later (see the handler: unchanged is a no-op,
+    // changed after the reveal goes through the collection fade).
     preferencesProc.nextUndo = undoHide
     preferencesProc.successMessage = ""
     preferencesProc.command = ["python3", scriptPath("preferences.py"), "read"]
@@ -454,18 +503,34 @@ Item {
           var next = JSON.parse(text)
           var command = preferencesProc.command
           var favorite = command[2] === "favorite"
+          // A background star changes membership only while the filter is on.
+          var quiet = favorite || (command[2] === "favorite-background" && !root.favoriteBackgroundsOnly)
+          // abdo: open a background re-read on top of choices already in use.
+          var refresh = command[2] === "read" && root.preferencesReady
+          if (refresh && JSON.stringify(next) === JSON.stringify(root.preferences)) {
+            root.undoHide = preferencesProc.nextUndo
+            root.curationMessage = preferencesProc.successMessage
+            if (root.settleOpeningFavorites()) { root.scrubQuick = true; root.rebuild(true) }
+            return
+          }
           if (favorite) { root.favoritePulseOn = command[4] === "true"; root.favoritePulse = command[3] }
           root.preferences = next
           root.favoritePulse = ""
           root.preferencesReady = true
+          // abdo: open changed before the reveal: re-land Favorites on the fresh file.
+          if (refresh && root.opened && !root.viewReady) root.openingFavoritesSettled = false
           var landed = root.settleOpeningFavorites()
-          root.curatedThemes = Model.curate(root.themes, root.preferences, false, root.showHidden)
+          root.curatedThemes = Model.curate(root.themes, root.preferences, false, root.showHidden, root.favoriteBackgroundsOnly)
           root.undoHide = preferencesProc.nextUndo
           root.curationMessage = preferencesProc.successMessage
-          if (favorite && root.favoritesOnly && !root.filterText) root.transitionCollection()
+          // abdo: open the file changed under a view already on screen: swap the
+          // strip's model while it is faded out, as a filter change does, rather
+          // than letting the model reset show a frame of the wrong cards.
+          if (refresh && !landed && root.opened && root.viewReady) root.transitionCollection()
+          else if (favorite && root.favoritesOnly && !root.filterText) root.transitionCollection()
           // A star anywhere else changes no row's membership or order (search
           // spans the whole collection), so there is nothing to rebuild.
-          else if (!favorite || landed) { root.scrubQuick = true; root.rebuild(landed) }
+          else if (!quiet || landed) { root.scrubQuick = true; root.rebuild(landed) }
         } catch (e) { root.curationMessage = "Could not read saved choices" }
       }
     }
@@ -477,7 +542,7 @@ Item {
   function saveChoice(action, name, value, background, undo, message) {
     if (!preferencesReady || preferencesProc.running) return
     var args = ["python3", scriptPath("preferences.py"), action, name, value ? "true" : "false"]
-    if (action === "hidden") args.push(background)
+    if (action === "hidden" || action === "favorite-background") args.push(background)
     preferencesProc.nextUndo = undo
     preferencesProc.successMessage = message
     preferencesProc.command = args
@@ -506,11 +571,17 @@ Item {
                "")
   }
 
+  function toggleBackgroundFavorite() {
+    if (!selected || !selected.backgrounds.length) return
+    saveChoice("favorite-background", selected.name, !backgroundFavorite,
+               Model.backgroundId(selectedBackground), undoHide, "")
+  }
+
   function restoreLastHidden() {
     if (undoHide) saveChoice("hidden", undoHide.name, false, undoHide.key, null, "")
   }
 
-  function curationStatus() { return JSON.stringify({available: true, ready: preferencesReady, favorites: preferences.favorites.length, viewReady: viewReady}) }
+  function curationStatus() { return JSON.stringify({available: true, ready: preferencesReady, favorites: preferences.favorites.length, favoriteBackgroundsOnly: favoriteBackgroundsOnly, viewReady: viewReady}) }
 
   // Side-effect-free. Where the last exit got to in waiting for a desktop intro.
   function introStatus() { return JSON.stringify({seen: introSeen, waiting: introWaiting}) }
@@ -544,7 +615,7 @@ Item {
   }
 
   function recurate() {
-    curatedThemes = Model.curate(themes, preferences, false, showHidden)
+    curatedThemes = Model.curate(themes, preferences, false, showHidden, favoriteBackgroundsOnly)
     transitionCollection()
   }
 
@@ -600,6 +671,20 @@ Item {
     recurate()
   }
   function toggleShowHidden() { showHidden = !showHidden; recurate() }
+  // Only the background column changes, so the theme strip does not fade; the
+  // selected background is kept by name when it survives the filter, and an
+  // unstarred one hands over to the first favorite rather than a clamped index.
+  // `selecting` holds the staging handlers off until bgIndex has its final value.
+  function toggleFavoriteBackgroundsOnly() {
+    var before = selectedBackground
+    favoriteBackgroundsOnly = !favoriteBackgroundsOnly
+    curatedThemes = Model.curate(themes, preferences, false, showHidden, favoriteBackgroundsOnly)
+    scrubQuick = true
+    selecting = true
+    rebuild(false)
+    if (favoriteBackgroundsOnly && selected && Model.backgroundIndexOf(selected, before) === -1) bgIndex = 0
+    selecting = false
+  }
 
   Process {
     id: thumbsProc
@@ -623,9 +708,10 @@ Item {
     if (changed) themes = parsed.themes || []
     openingIndexReady = true
     settleOpeningFavorites()
-    curatedThemes = Model.curate(themes, preferences, false, showHidden)
+    curatedThemes = Model.curate(themes, preferences, false, showHidden, favoriteBackgroundsOnly)
     rebuild(!refresh || !opened || !viewReady)
     stageBackground()
+    if (!warmed && !opened && !warming && !warmStart.running) warmStart.start()  // abdo: open
     if (!thumbsProc.running) thumbsProc.running = true
   }
 
@@ -1254,13 +1340,17 @@ Item {
 
   PanelWindow {
     id: panel
-    visible: root.opened
+    visible: root.opened || root.warming  // abdo: open warm-up
     anchors { top: true; bottom: true; left: true; right: true }
     color: "transparent"
     WlrLayershell.namespace: "swatch"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    // abdo: open never Exclusive while warming, or keys typed at that moment are taken.
+    WlrLayershell.keyboardFocus: root.opened && !root.warming ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     exclusionMode: ExclusionMode.Ignore
+    // abdo: open fully click-through while warming; null is the whole window, as before.
+    mask: root.warming ? warmNoInput : null
+    Region { id: warmNoInput }
 
     readonly property real dpr: screen ? screen.devicePixelRatio : 1
 
@@ -1281,6 +1371,9 @@ Item {
       id: stage
       anchors.fill: parent
       clip: true
+      // abdo: open warm-up draws off the screen: the scenegraph does not cull by
+      // position, so textures and layers still upload, and nothing is painted.
+      transform: Translate { x: root.warming ? panel.width * 2 + 64 : 0 }
 
       // Only live during the exit: a layer on a screen-size item costs a render
       // target, and there is nothing to defocus while you are still choosing.
@@ -1555,6 +1648,8 @@ Item {
           if (!root.viewReady) { if (k === Qt.Key_Escape) root.dismiss(); return }
           if (event.modifiers === Qt.ControlModifier && k === Qt.Key_F) root.toggleFavoritesOnly()
           else if (!root.searching && event.modifiers === Qt.NoModifier && k === Qt.Key_F) root.toggleFavorite()
+          else if (event.modifiers === (Qt.ControlModifier | Qt.ShiftModifier) && k === Qt.Key_F) root.toggleFavoriteBackgroundsOnly()
+          else if (!root.searching && event.modifiers === Qt.ShiftModifier && k === Qt.Key_F) root.toggleBackgroundFavorite()
           else if ((event.modifiers & Qt.ControlModifier) && k === Qt.Key_H) root.toggleShowHidden()
           else if ((event.modifiers & Qt.ControlModifier) && k === Qt.Key_Z) root.restoreLastHidden()
           else if (k === Qt.Key_Delete && !root.searching) root.toggleBackgroundHidden()
@@ -1669,7 +1764,8 @@ Item {
         // the border does the marking. Only when there is something to choose.
         Item {
           id: bgArea
-          visible: !!root.selected && (root.selected.backgrounds.length > 1 || root.selectedHiddenCount > 0)
+          visible: !!root.selected && (root.selected.backgrounds.length > 1 || root.selectedHiddenCount > 0
+                                         || (root.favoriteBackgroundsOnly && root.selected.backgrounds.length > 0))
           width: root.bgThumbW + root.sp(120)
           height: root.bgStripH
           readonly property real selectedCenter: root.bgThumbH / 2
@@ -1732,6 +1828,7 @@ Item {
               readonly property var modelData: root.selected ? (root.selected.backgrounds[index] || "") : ""
               readonly property bool sel: index === root.bgIndex
               readonly property bool hidden: !!root.selected && Model.isHidden(root.preferences, root.selected.name, modelData)
+              readonly property bool starred: !!root.selected && Model.isFavoriteBackground(root.preferences, root.selected.name, modelData)
               z: sel ? 1 : 0
               readonly property string key: root.selected && root.selected.bgKeys ? (root.selected.bgKeys[index] || "") : ""
               width: root.bgThumbW
@@ -1798,6 +1895,17 @@ Item {
                 HiddenEye { anchors.centerIn: parent }
 
               }
+              // Same glyph and outline as a theme card's star; plain text, no layer.
+              Text {
+                anchors { right: parent.right; top: parent.top; rightMargin: root.sp(8); topMargin: root.sp(6) }
+                visible: bgCell.starred
+                text: "★"
+                color: root.fg
+                font.family: Style.fontFamily
+                font.pixelSize: root.fz.caption
+                style: Text.Outline
+                styleColor: Util.alpha(root.bg, 0.9)
+              }
               MouseArea {
                 anchors.fill: parent
                 // abdo: perf a clicked background glides, as it did before the bg-axis-only glide
@@ -1837,6 +1945,14 @@ Item {
             Text { text: root.selected ? (root.bgIndex + 1) + " / " + root.selected.backgrounds.length : ""; color: root.fg; font.family: Style.fontFamily; font.pixelSize: root.fz.title; font.weight: Font.DemiBold }
             Text { text: "backgrounds"; color: root.fg; opacity: 0.7; font.family: Style.fontFamily; font.pixelSize: root.fz.caption }
             Text { text: "↑ ↓"; color: root.fg; opacity: 0.5; font.family: Style.fontFamily; font.pixelSize: root.fz.caption }
+            Text {
+              visible: root.favoriteBackgroundsOnly
+              text: root.selected && root.selected.favoriteBackgroundsOnly ? "★ Favorites · Ctrl+Shift+F" : "No visible favorites · all shown"
+              color: root.fg
+              opacity: 0.45
+              font.family: Style.fontFamily
+              font.pixelSize: root.fz.caption
+            }
           }
 
           MouseArea {

@@ -25,18 +25,36 @@ def valid_background(value):
             and "/" not in value and "\x00" not in value)
 
 
-def validate(data):
-    if not isinstance(data, dict) or set(data) != {"version", "favorites", "hidden"} or data["version"] != 1:
-        raise ValueError("Invalid preferences")
-    favorites, hidden = data["favorites"], data["hidden"]
-    if not isinstance(favorites, list) or len(favorites) > 512 or not all(valid_name(x) for x in favorites):
-        raise ValueError("Invalid favorites")
-    if not isinstance(hidden, dict) or len(hidden) > 512:
-        raise ValueError("Invalid hidden backgrounds")
-    for name, entries in hidden.items():
+VERSION = 2
+KEYS_V1 = {"version", "favorites", "hidden"}
+KEYS = KEYS_V1 | {"favoriteBackgrounds"}
+
+
+def empty():
+    return {"version": VERSION, "favorites": [], "hidden": {}, "favoriteBackgrounds": {}}
+
+
+def validate_backgrounds(entries_by_theme, label):
+    if not isinstance(entries_by_theme, dict) or len(entries_by_theme) > 512:
+        raise ValueError("Invalid " + label + " backgrounds")
+    for name, entries in entries_by_theme.items():
         if (not valid_name(name) or not isinstance(entries, list) or len(entries) > 200
                 or not all(valid_background(x) for x in entries)):
-            raise ValueError("Invalid hidden background")
+            raise ValueError("Invalid " + label + " background")
+
+
+def validate(data):
+    # Version 1 had no favorite backgrounds; it migrates in memory, losslessly,
+    # and is written back as version 2 only by the next mutation.
+    if isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1 and set(data) == KEYS_V1:
+        data = dict(data, version=VERSION, favoriteBackgrounds={})
+    if not isinstance(data, dict) or set(data) != KEYS or type(data["version"]) is not int or data["version"] != VERSION:
+        raise ValueError("Invalid preferences")
+    favorites = data["favorites"]
+    if not isinstance(favorites, list) or len(favorites) > 512 or not all(valid_name(x) for x in favorites):
+        raise ValueError("Invalid favorites")
+    validate_backgrounds(data["hidden"], "hidden")
+    validate_backgrounds(data["favoriteBackgrounds"], "favorite")
     return data
 
 
@@ -44,7 +62,7 @@ def read(directory):
     try:
         fd = os.open("preferences.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     except FileNotFoundError:
-        return {"version": 1, "favorites": [], "hidden": {}}
+        return empty()
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > CAP:
@@ -58,14 +76,14 @@ def read(directory):
 def main():
     signal.alarm(5)
     action = sys.argv[1] if len(sys.argv) > 1 else "read"
-    if action not in ("read", "favorite", "hidden"):
+    if action not in ("read", "favorite", "hidden", "favorite-background"):
         raise ValueError("Unknown action")
     # A read-only script descriptor serializes mutations without a writable lock file.
     with open(__file__, "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         path = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "omarchy/swatch"
         if not path.exists() and action == "read":
-            print(json.dumps({"version": 1, "favorites": [], "hidden": {}}))
+            print(json.dumps(empty()))
             return
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -81,12 +99,14 @@ def main():
                     key = sys.argv[4]
                     if not valid_background(key):
                         raise ValueError("Invalid background identity")
-                    entries = data["hidden"].setdefault(name, [])
+                    field = "hidden" if action == "hidden" else "favoriteBackgrounds"
+                    entries = data[field].setdefault(name, [])
                 if value == "true" and key not in entries:
                     entries.append(key)
                 elif value == "false" and key in entries:
                     entries.remove(key)
-                data["hidden"] = {k: v for k, v in data["hidden"].items() if v}
+                for field in ("hidden", "favoriteBackgrounds"):
+                    data[field] = {k: v for k, v in data[field].items() if v}
                 validate(data)
             raw = json.dumps(data, ensure_ascii=True).encode()
             if len(raw) > CAP:

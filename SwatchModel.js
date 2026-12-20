@@ -42,13 +42,22 @@ function backgroundId(path) {
   return (String(path).indexOf("/omarchy/backgrounds/") !== -1 ? "extra:" : "theme:") + baseName(path)
 }
 
-function isHidden(preferences, name, path) {
-  var map = preferences.hidden || {}
-  var hidden = Object.prototype.hasOwnProperty.call(map, name) ? map[name] : []
-  return hidden.indexOf(backgroundId(path)) !== -1
+function listFor(map, name) {
+  return map && Object.prototype.hasOwnProperty.call(map, name) ? map[name] : []
 }
 
-function curate(themes, preferences, favoritesOnly, showHidden) {
+function isHidden(preferences, name, path) {
+  return listFor(preferences.hidden, name).indexOf(backgroundId(path)) !== -1
+}
+
+function isFavoriteBackground(preferences, name, path) {
+  return listFor(preferences.favoriteBackgrounds, name).indexOf(backgroundId(path)) !== -1
+}
+
+// favoriteBackgroundsOnly narrows a theme's backgrounds to its starred ones
+// that are still visible; a theme with none keeps the full list, so the
+// background column is never empty. Hidden stays hidden unless revealed.
+function curate(themes, preferences, favoritesOnly, showHidden, favoriteBackgroundsOnly) {
   var favorites = preferences.favorites || []
   var result = []
   for (var i = 0; i < themes.length; i++) {
@@ -56,15 +65,19 @@ function curate(themes, preferences, favoritesOnly, showHidden) {
     if (favoritesOnly && favorites.indexOf(theme.name) === -1) continue
     var row = Object.assign({}, theme)
     row.favorite = favorites.indexOf(theme.name) !== -1
-    var hiddenMap = preferences.hidden || {}
-    var hidden = Object.prototype.hasOwnProperty.call(hiddenMap, theme.name) ? hiddenMap[theme.name] : []
-    if (!hidden.length) { result.push(row); continue }
+    var hidden = listFor(preferences.hidden, theme.name)
+    var starred = favoriteBackgroundsOnly ? listFor(preferences.favoriteBackgrounds, theme.name) : []
+    if (!hidden.length && !starred.length) { result.push(row); continue }
     var indices = []
     var backgrounds = theme.backgrounds || []
     for (var j = 0; j < backgrounds.length; j++)
-      if (showHidden || !isHidden(preferences, theme.name, backgrounds[j])) indices.push(j)
+      if (showHidden || hidden.indexOf(backgroundId(backgrounds[j])) === -1) indices.push(j)
     // Upstream can remove the only unhidden wallpaper; keep a usable fallback.
     if (!indices.length && backgrounds.length) indices.push(0)
+    if (starred.length) {
+      var favored = indices.filter(function(index) { return starred.indexOf(backgroundId(backgrounds[index])) !== -1 })
+      if (favored.length) { indices = favored; row.favoriteBackgroundsOnly = true }
+    }
     ;["backgrounds", "bgKeys", "bgVideos", "bgVideoKeys"].forEach(function(field) {
       row[field] = indices.map(function(index) { return (theme[field] || [])[index] || "" })
     })
@@ -72,7 +85,7 @@ function curate(themes, preferences, favoritesOnly, showHidden) {
       row.preview = row.backgrounds[0] || ""
       row.previewKey = row.bgKeys[0] || ""
     }
-    row.hiddenCount = backgrounds.filter(function(path) { return isHidden(preferences, theme.name, path) }).length
+    row.hiddenCount = backgrounds.filter(function(path) { return hidden.indexOf(backgroundId(path)) !== -1 }).length
     result.push(row)
   }
   return result
@@ -179,5 +192,5 @@ function ansi(theme) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { browse: browse, curate: curate, backgroundId: backgroundId, isHidden: isHidden, matches: matches, filter: filter, nextMode: nextMode, indexOf: indexOf, findByName: findByName, clamp: clamp, wrap: wrap, backgroundAt: backgroundAt, backgroundIndexOf: backgroundIndexOf, keyAt: keyAt, thumbPath: thumbPath, stagePath: stagePath, videoKeyAt: videoKeyAt, videoPath: videoPath, hasVideo: hasVideo, ansi: ansi, MODES: MODES }
+  module.exports = { browse: browse, curate: curate, backgroundId: backgroundId, isHidden: isHidden, isFavoriteBackground: isFavoriteBackground, matches: matches, filter: filter, nextMode: nextMode, indexOf: indexOf, findByName: findByName, clamp: clamp, wrap: wrap, backgroundAt: backgroundAt, backgroundIndexOf: backgroundIndexOf, keyAt: keyAt, thumbPath: thumbPath, stagePath: stagePath, videoKeyAt: videoKeyAt, videoPath: videoPath, hasVideo: hasVideo, ansi: ansi, MODES: MODES }
 }

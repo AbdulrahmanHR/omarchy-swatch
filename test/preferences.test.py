@@ -55,6 +55,51 @@ class PreferencesTest(unittest.TestCase):
         os.mkfifo(self.path)
         self.run_helper("read", success=False)
 
+    def test_favorite_backgrounds_round_trip(self):
+        self.assertEqual(self.run_helper("read")["favoriteBackgrounds"], {})
+        self.run_helper("favorite-background", "tokyo-night", "true", "theme:1.jpg")
+        self.run_helper("favorite-background", "tokyo-night", "true", "extra:1.jpg")
+        self.run_helper("favorite-background", "tokyo-night", "true", "theme:1.jpg")
+        self.run_helper("hidden", "tokyo-night", "true", "theme:1.jpg")
+        saved = json.loads(self.path.read_bytes())
+        self.assertEqual(saved["version"], 2)
+        self.assertEqual(saved["favoriteBackgrounds"], {"tokyo-night": ["theme:1.jpg", "extra:1.jpg"]})
+        self.assertEqual(saved["hidden"], {"tokyo-night": ["theme:1.jpg"]})
+        self.run_helper("favorite-background", "tokyo-night", "false", "theme:1.jpg")
+        cleared = self.run_helper("favorite-background", "tokyo-night", "false", "extra:1.jpg")
+        self.assertEqual(cleared["favoriteBackgrounds"], {})
+        self.assertEqual(cleared["hidden"], {"tokyo-night": ["theme:1.jpg"]})
+        self.run_helper("favorite-background", "tokyo-night", "true", "theme:../x", success=False)
+        self.run_helper("favorite-background", "../x", "true", "theme:1.jpg", success=False)
+        self.run_helper("favorite-background", "tokyo-night", "true", success=False)
+
+    def test_version_1_migrates_without_loss(self):
+        self.path.parent.mkdir(parents=True)
+        old = b'{"version": 1, "favorites": ["retro-82"], "hidden": {"nord": ["theme:a.png"]}}'
+        self.path.write_bytes(old)
+        read = self.run_helper("read")
+        self.assertEqual(read, {"version": 2, "favorites": ["retro-82"], "hidden": {"nord": ["theme:a.png"]},
+                                "favoriteBackgrounds": {}})
+        self.assertEqual(self.path.read_bytes(), old)  # reads never write
+        self.run_helper("favorite-background", "nord", "true", "theme:b.png")
+        self.assertEqual(json.loads(self.path.read_bytes()),
+                         {"version": 2, "favorites": ["retro-82"], "hidden": {"nord": ["theme:a.png"]},
+                          "favoriteBackgrounds": {"nord": ["theme:b.png"]}})
+
+    def test_refuses_malformed_schema_without_writing(self):
+        self.path.parent.mkdir(parents=True)
+        for raw in [b'{"version": 2, "favorites": [], "hidden": {}}',
+                    b'{"version": 1, "favorites": [], "hidden": {}, "favoriteBackgrounds": {}}',
+                    b'{"version": true, "favorites": [], "hidden": {}}',
+                    b'{"version": 3, "favorites": [], "hidden": {}, "favoriteBackgrounds": {}}',
+                    b'{"version": 2, "favorites": [], "hidden": {}, "favoriteBackgrounds": []}',
+                    b'{"version": 2, "favorites": [], "hidden": {}, "favoriteBackgrounds": {"a": ["x/y"]}}',
+                    b'{"version": 2, "favorites": [], "hidden": {}, "favoriteBackgrounds": {"../a": []}}']:
+            self.path.write_bytes(raw)
+            self.run_helper("read", success=False)
+            self.run_helper("favorite-background", "good", "true", "theme:1.jpg", success=False)
+            self.assertEqual(self.path.read_bytes(), raw)
+
     def test_concurrent_updates_are_merged(self):
         processes = [subprocess.Popen(["python3", str(SCRIPT), "favorite", name, "true"],
                                       env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

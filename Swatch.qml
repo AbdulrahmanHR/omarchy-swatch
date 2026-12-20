@@ -76,7 +76,15 @@ Item {
   property real exitBlur: 0
   property real blackout: 0
   property bool liftPending: false
-  readonly property int holdFloorMs: 180
+  readonly property int holdFloorMs: 120   // abdo: apply was 180
+  // abdo: apply the floor counts from when the black went fully up, not from
+  // the landing: by the time the link lands the black has usually been up for
+  // longer than the floor already, and holding it again is dead time.
+  property double blackUpAt: 0
+  property int liftHoldMs: holdFloorMs
+  // abdo: apply the theme being applied, so its palette can go onto the shell
+  // under the black once the background has landed (see landed()).
+  property var applyEntry: null
 
   // When the chosen background has an intro, stock plays it (omarchy-theme-set
   // for a new theme, omarchy-theme-bg-set for the current one; see apply.sh)
@@ -136,7 +144,7 @@ Item {
   // most of the way across and then happens fast enough to read as a cut. Held
   // arrow keys fall back to a plain quick blend — a bar per keypress is a mess.
   readonly property int fadeMs: scrubAxis === "bg" ? 150 : (scrubQuick ? 110 : 90)
-  readonly property int fadeDelayMs: (scrubAxis === "bg" || scrubQuick) ? 0 : 170
+  readonly property int fadeDelayMs: 0  // abdo: no 170 ms hold before the crossfade
   // Everything that isn't the wallpaper. It goes the moment a choice is
   // committed, leaving the candidate's wallpaper and the real bar — which is
   // the desktop that is a moment away. Instant on open (the Behavior is armed
@@ -157,7 +165,7 @@ Item {
     interval: 1000
     onTriggered: root.previewsQuiet = root.videoMoving
   }
-  property bool livePreview: true
+  property bool livePreview: false  // abdo: live shell retint off (too heavy with many plugins)
 
   readonly property var selected: (selectedIndex >= 0 && selectedIndex < rows.length) ? rows[selectedIndex] : null
   readonly property string selectedBackground: Model.backgroundAt(selected, bgIndex)
@@ -175,7 +183,7 @@ Item {
   // held arrow opens nothing and a deliberate landing on a cold clip still has
   // it moving by the time the wipe finishes.
   readonly property string selectedVideoKey: Model.videoKeyAt(selected, bgIndex)
-  readonly property bool videoAvailable: selectedVideoKey !== "" && !applying && opened && viewReady
+  readonly property bool videoAvailable: false  // abdo: intro videos off for speed
   property bool videoArmed: false
   readonly property int videoArmDelayMs: 120
 
@@ -219,7 +227,7 @@ Item {
   // open even on a background that had been warm seconds earlier. Which clips
   // are slotted is what bounds this, not when they may open; scrubRapid is
   // handled in stageVideo, which simply declines to restage mid-burst.
-  readonly property bool videoSlotsLoadable: opened && !applying
+  readonly property bool videoSlotsLoadable: false  // abdo: no video players held open
   readonly property var ansi: Model.ansi(selected)
   readonly property color bg: selected ? selected.colors.background || "#101315" : "#101315"
   readonly property color fg: selected ? selected.colors.foreground || "#cacccc" : "#cacccc"
@@ -290,6 +298,8 @@ Item {
     exitBlur = 0
     blackout = 0
     liftPending = false
+    blackUpAt = 0          // abdo: apply
+    applyEntry = null      // abdo: apply
     introSeen = false
     introWaiting = false
     scrubArmed = false
@@ -803,6 +813,7 @@ Item {
   property bool selecting: false
   function selectTheme(index) {
     selecting = true
+    scrubAxis = "theme"  // abdo: perf a click/drag theme change must not glide the bg strip (count model no longer resets it)
     selectedIndex = index
     bgIndex = 0
     selecting = false
@@ -987,7 +998,7 @@ Item {
     var prev = shownKey
     wipeFrom = prev
     var moving = opened && viewReady && !applying && scrubArmed && !!prev
-    var wipe = moving && !scrubQuick && !wiping
+    var wipe = false  // abdo: masked full-screen wipe off
     if (wipe) {
       wipeT = 1 + wipeSpread
       wipeSweep.to = -wipeSpread
@@ -1047,6 +1058,9 @@ Item {
     var args = [scriptPath("apply.sh"), t.name]
     if (bg) args.push(bg)
     applyTarget = bg
+    blackUpAt = 0   // abdo: apply
+    // abdo: apply only a theme change has a palette to hand the shell early
+    applyEntry = t.name !== currentTheme ? t : null
     Quickshell.execDetached(args)
 
     // apply.sh leaves the desktop alone when the theme and background are the
@@ -1068,7 +1082,9 @@ Item {
   // the shell's own reveal both finish unseen, which is exactly what the black
   // is for. We lift on the signal, not on a guess.
 
-  Timer { id: landPoll; interval: 100; repeat: true; onTriggered: if (!landProc.running) landProc.running = true }
+  // abdo: apply 50 ms between probes (was 100): the gap after each probe is
+  // pure waiting, and a probe is cheap now that land.sh asks the shell in parallel.
+  Timer { id: landPoll; interval: 50; repeat: true; onTriggered: if (!landProc.running) landProc.running = true }
   Timer { id: landDeadline; interval: 3000; onTriggered: root.landed() }
 
   Process {
@@ -1091,14 +1107,27 @@ Item {
       if (!introWaiting) { introWaiting = true; landDeadline.stop(); introDeadline.restart() }
       return
     }
-    if (lines[0] === lines[1] || introWaiting) landed()
+    if (lines[0] === lines[1] || introWaiting) landed(true)   // abdo: apply confirmed, not a deadline
   }
 
-  function landed() {
+  function landed(confirmed) {
     landPoll.stop()
     landDeadline.stop()
     introDeadline.stop()
     introWaiting = false
+    // abdo: apply the shell's retint, under the black. omarchy-theme-set's own
+    // `shell applyTheme` costs ~0.4 s of the shell's thread when the colours
+    // change, on the critical path of the switch and in the middle of the lift
+    // (which froze for it). Done here, while the black is up and theme-set is
+    // still staging and rendering templates (no shell IPC of its own until
+    // then), its applyTheme later finds the same palette loaded and returns in
+    // ~0.1 s, and the bar is already right when the cover comes off. The same
+    // calls applyTheme makes (applyPalette). Only on a confirmed landing: a
+    // deadline means the switch is late or failed, and stock retints when it
+    // gets there. After an intro the shell's reveal has already retinted.
+    // It runs once the black is fully up (startLift), never mid-dip, where the
+    // stall would freeze the defocus on screen.
+    if (!(confirmed && !introSeen)) applyEntry = null
     requestLift()
   }
 
@@ -1110,6 +1139,16 @@ Item {
   function requestLift() {
     if (!applying || liftUp.running) return
     if (dipDown.running) { liftPending = true; return }
+    startLift()
+  }
+
+  // abdo: apply the palette (if one is due) under the full black, then the lift,
+  // holding only what is left of the floor since the black went up.
+  function startLift() {
+    var entry = applyEntry
+    applyEntry = null
+    if (entry) applyPalette(entry.colorsToml, entry.shellToml)
+    liftHoldMs = blackUpAt > 0 ? Math.max(0, holdFloorMs - (Date.now() - blackUpAt)) : holdFloorMs
     liftUp.restart()
   }
 
@@ -1127,28 +1166,40 @@ Item {
   // and a slow arrival is what makes it read as a decision rather than a fade.
   ParallelAnimation {
     id: dipDown
-    NumberAnimation { target: root; property: "exitBlur"; to: 1; duration: 300; easing.type: Easing.InQuad }
-    NumberAnimation { target: wallpaperLayer; property: "scale"; to: 1.10; duration: 460; easing.type: Easing.OutQuad }
+    // abdo: apply 380 ms (was 460): the switch usually lands inside the dip,
+    // so the dip is the wait. Same shape, defocus still leads the black.
+    NumberAnimation { target: root; property: "exitBlur"; to: 1; duration: 240; easing.type: Easing.InQuad }
+    NumberAnimation { target: wallpaperLayer; property: "scale"; to: 1.10; duration: 380; easing.type: Easing.OutQuad }
     SequentialAnimation {
-      PauseAnimation { duration: 200 }   // 200 ms of visible defocus before any black
-      NumberAnimation { target: root; property: "blackout"; to: 1; duration: 260; easing.type: Easing.InQuad }
+      PauseAnimation { duration: 160 }   // 160 ms of visible defocus before any black (abdo: apply was 200)
+      NumberAnimation { target: root; property: "blackout"; to: 1; duration: 220; easing.type: Easing.InQuad }
     }
-    onFinished: if (root.liftPending) { root.liftPending = false; liftUp.restart() }
+    onFinished: {
+      root.blackUpAt = Date.now()   // abdo: apply
+      if (root.liftPending) { root.liftPending = false; root.startLift() }
+    }
   }
 
   SequentialAnimation {
     id: liftUp
-    PauseAnimation { duration: root.holdFloorMs }
+    PauseAnimation { duration: root.liftHoldMs }   // abdo: apply was holdFloorMs every time
     ScriptAction { script: if (root.introSeen) stage.opacity = 0 }
+    // abdo: apply 440 ms in all (was 640 + a separate 160 ms fade): the black
+    // still clears first and fast (240, was 300) and the picture still sharpens
+    // after it, and the closing crossfade overlaps the tail of the sharpening,
+    // where the blur is under 4% and the zoom under 0.4%.
     ParallelAnimation {
-      NumberAnimation { target: root; property: "blackout"; to: 0; duration: 300; easing.type: Easing.OutQuad }
-      NumberAnimation { target: root; property: "exitBlur"; to: 0; duration: 640; easing.type: Easing.OutCubic }
-      NumberAnimation { target: wallpaperLayer; property: "scale"; to: 1; duration: 640; easing.type: Easing.OutCubic }
+      NumberAnimation { target: root; property: "blackout"; to: 0; duration: 240; easing.type: Easing.OutQuad }
+      NumberAnimation { target: root; property: "exitBlur"; to: 0; duration: 440; easing.type: Easing.OutCubic }
+      NumberAnimation { target: wallpaperLayer; property: "scale"; to: 1; duration: 440; easing.type: Easing.OutCubic }
+      // The cover is sharp again and identical to the desktop under it, so this
+      // last crossfade is invisible — the matching image finally paying off.
+      // (After an intro the stage is already gone and this is a no-op.)
+      SequentialAnimation {
+        PauseAnimation { duration: 300 }
+        NumberAnimation { target: stage; property: "opacity"; to: 0; duration: 140 }
+      }
     }
-    // The cover is sharp again and identical to the desktop under it, so this
-    // last crossfade is invisible — the matching image finally paying off.
-    // (After an intro the stage is already gone and this is a no-op.)
-    NumberAnimation { target: stage; property: "opacity"; to: 0; duration: 160 }
     onFinished: root.dismiss()
   }
 
@@ -1319,8 +1370,13 @@ Item {
             anchors.fill: parent
             // During a wipe both sides are opaque and the mask does the work;
             // otherwise this is the plain crossfade it always was.
-            z: incoming ? 1 : 0
-            opacity: incoming || outgoing ? 1 : 0
+            // abdo: perf ready-but-hidden slots draw underneath the shown one, so their
+            // textures upload before you land on them. Stage and thumb copies are opaque
+            // JPEGs fitted PreserveAspectCrop, and shownKey only moves to a ready slot, so
+            // the shown slot always covers them; z 0 keeps them below it either way.
+            z: incoming ? 2 : outgoing ? 1 : 0
+            // abdo: perf only once something is shown, so a first-open fallback still shows root.bg
+            opacity: incoming || outgoing || (fullReady && root.shownKey !== "") ? 1 : 0
             // Not while landing. The first show of an open is arriving at the
             // desktop you already have, not moving between two candidates, and
             // the slot holding the theme you left on last time is still opaque.
@@ -1329,7 +1385,7 @@ Item {
             // to fade — which reads as the picker opening on the wrong theme
             // and then correcting itself.
             Behavior on opacity {
-              enabled: !root.wiping && !root.landing
+              enabled: false  // abdo: no crossfade, instant cut
               SequentialAnimation {
                 PauseAnimation { duration: root.fadeDelayMs }
                 NumberAnimation { duration: root.fadeMs; easing.type: Easing.InOutQuad }
@@ -1399,7 +1455,7 @@ Item {
             // The live clip paints over the one handing off to it, whichever
             // slot indices the two happen to occupy.
             z: live ? 3 : 2
-            active: root.opened && key !== ""
+            active: false  // abdo: never load video players
             asynchronous: true
             source: "VideoStage.qml"
             opacity: status !== Loader.Ready || !item ? 0
@@ -1628,7 +1684,8 @@ Item {
             width: root.bgThumbW
             height: root.bgStripH
             orientation: ListView.Vertical
-            model: root.selected ? root.selected.backgrounds : []
+            // abdo: perf count model: a same-length theme keeps its delegates and they re-read their row
+            model: root.selected ? root.selected.backgrounds.length : 0
             // A quiet end marker, part of the scrollable content. It is not
             // a selectable wallpaper or a control; Ctrl+H reveals hidden items.
             footer: Item {
@@ -1659,8 +1716,9 @@ Item {
             highlightRangeMode: ListView.StrictlyEnforceRange
             preferredHighlightBegin: 0
             preferredHighlightEnd: root.bgThumbH
-            highlightMoveDuration: root.viewReady && !root.rebuilding ? 140 : 0
-            cacheBuffer: root.bgThumbH * 8
+            // abdo: perf glide only on the bg axis; a theme change snaps, as the old model reset did
+            highlightMoveDuration: root.viewReady && !root.rebuilding && root.scrubAxis === "bg" ? 140 : 0
+            cacheBuffer: root.bgThumbH * 2  // abdo: perf was * 8
             reuseItems: true
             boundsBehavior: Flickable.StopAtBounds
             onCurrentIndexChanged: {
@@ -1670,7 +1728,8 @@ Item {
             delegate: Item {
               id: bgCell
               required property int index
-              required property var modelData
+              // abdo: perf read from the row (count model), not injected
+              readonly property var modelData: root.selected ? (root.selected.backgrounds[index] || "") : ""
               readonly property bool sel: index === root.bgIndex
               readonly property bool hidden: !!root.selected && Model.isHidden(root.preferences, root.selected.name, modelData)
               z: sel ? 1 : 0
@@ -1741,8 +1800,9 @@ Item {
               }
               MouseArea {
                 anchors.fill: parent
-                onClicked: root.bgIndex = bgCell.index
-                onDoubleClicked: { root.bgIndex = bgCell.index; root.apply() }
+                // abdo: perf a clicked background glides, as it did before the bg-axis-only glide
+                onClicked: { root.scrubAxis = "bg"; root.bgIndex = bgCell.index }
+                onDoubleClicked: { root.scrubAxis = "bg"; root.bgIndex = bgCell.index; root.apply() }
               }
             }
           }
@@ -1849,7 +1909,8 @@ Item {
           from: 0; to: 1
           duration: previews.durationMs
           easing.type: Easing.Linear
-          onFinished: previews.previousTheme = null
+          // abdo: perf keep previousTheme (its panels are hidden at progress 1); nulling re-laid every sample line
+          onFinished: {}
         }
 
         Item {
@@ -1936,24 +1997,25 @@ Item {
           }
         }
 
+        // abdo: perf StyledText + <font> instead of RichText (no QTextDocument per line per step)
         Column {
           id: sample
           anchors { left: parent.left; top: parent.top; leftMargin: samples.padding + samples.skewTerm; topMargin: samples.padding }
           spacing: 0
           readonly property int px: root.samplePx
           readonly property string ff: Style.fontFamily
-          Text { textFormat: Text.RichText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
-            text: '<span style="color:' + samples.accent + '">❯</span> <span style="color:' + samples.ansi[4] + '">~/dev/omarchy</span> <span style="color:' + samples.ansi[2] + '"> main</span>' }
-          Text { textFormat: Text.RichText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
-            text: '<span style="color:' + samples.accent + '">❯</span> ls' }
-          Text { textFormat: Text.RichText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
-            text: '<b><span style="color:' + samples.ansi[4] + '">bin/</span>&nbsp;&nbsp;<span style="color:' + samples.ansi[4] + '">shell/</span>&nbsp;&nbsp;<span style="color:' + samples.ansi[4] + '">themes/</span></b>&nbsp;&nbsp;README.md&nbsp;&nbsp;<span style="color:' + samples.ansi[2] + '">install.sh</span>' }
-          Text { textFormat: Text.RichText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
-            text: '<span style="color:' + samples.accent + '">❯</span> git status --short' }
-          Text { textFormat: Text.RichText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
-            text: '<span style="color:' + samples.ansi[1] + '">&nbsp;M</span> shell/plugins/swatch/Swatch.qml' }
-          Text { textFormat: Text.RichText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
-            text: '<span style="color:' + samples.ansi[0] + '">??</span> index.sh <span style="color:' + samples.ansi[3] + '">→</span> <span style="color:' + samples.ansi[5] + '">thumbs.sh</span>' }
+          Text { textFormat: Text.StyledText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
+            text: '<font color="' + samples.accent + '">❯</font> <font color="' + samples.ansi[4] + '">~/dev/omarchy</font> <font color="' + samples.ansi[2] + '"> main</font>' }
+          Text { textFormat: Text.StyledText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
+            text: '<font color="' + samples.accent + '">❯</font> ls' }
+          Text { textFormat: Text.StyledText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
+            text: '<b><font color="' + samples.ansi[4] + '">bin/</font>&nbsp;&nbsp;<font color="' + samples.ansi[4] + '">shell/</font>&nbsp;&nbsp;<font color="' + samples.ansi[4] + '">themes/</font></b>&nbsp;&nbsp;README.md&nbsp;&nbsp;<font color="' + samples.ansi[2] + '">install.sh</font>' }
+          Text { textFormat: Text.StyledText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
+            text: '<font color="' + samples.accent + '">❯</font> git status --short' }
+          Text { textFormat: Text.StyledText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
+            text: '<font color="' + samples.ansi[1] + '">&nbsp;M</font> shell/plugins/swatch/Swatch.qml' }
+          Text { textFormat: Text.StyledText; font.family: sample.ff; font.pixelSize: sample.px; color: samples.fg
+            text: '<font color="' + samples.ansi[0] + '">??</font> index.sh <font color="' + samples.ansi[3] + '">→</font> <font color="' + samples.ansi[5] + '">thumbs.sh</font>' }
           Row { spacing: root.sp(6)
             Text { id: prompt; text: "❯"; color: samples.accent; font.family: sample.ff; font.pixelSize: sample.px }
             Rectangle { width: prompt.implicitWidth; height: prompt.implicitHeight; color: samples.accent; anchors.verticalCenter: parent.verticalCenter } }
@@ -1984,6 +2046,7 @@ Item {
           }
         }
 
+        // abdo: perf StyledText + <font> instead of RichText (no QTextDocument per line per step)
         Column {
           id: code
           anchors { left: parent.left; top: parent.top; leftMargin: samples.padding + samples.skewCode; topMargin: samples.padding }
@@ -1998,29 +2061,29 @@ Item {
           readonly property string cm: Util.alpha(samples.fg, 0.5)
           readonly property string ind: "&nbsp;&nbsp;"
 
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: '<span style="color:' + code.cm + '"># app/models/theme.rb</span>' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: '<span style="color:' + code.kw + '">class</span> <span style="color:' + code.kon + '">Theme</span> &lt; <span style="color:' + code.kon + '">ApplicationRecord</span>' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: code.ind + '<span style="color:' + code.meth + '">belongs_to</span> <span style="color:' + code.sym + '">:author</span>' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: code.ind + '<span style="color:' + code.meth + '">has_many</span> <span style="color:' + code.sym + '">:backgrounds</span>, <span style="color:' + code.sym + '">dependent:</span> <span style="color:' + code.sym + '">:destroy</span>' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: code.ind + '<span style="color:' + code.meth + '">validates</span> <span style="color:' + code.sym + '">:name</span>, <span style="color:' + code.sym + '">presence:</span> <span style="color:' + code.kw + '">true</span>' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: code.ind + '<span style="color:' + code.meth + '">scope</span> <span style="color:' + code.sym + '">:dark</span>, -&gt; { <span style="color:' + code.meth + '">where</span>(<span style="color:' + code.sym + '">mode:</span> <span style="color:' + code.str + '">"dark"</span>) }' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg; text: "&nbsp;" }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: code.ind + '<span style="color:' + code.kw + '">def</span> <span style="color:' + code.meth + '">apply!</span>' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: code.ind + code.ind + '<span style="color:' + code.kon + '">Shell</span>.<span style="color:' + code.meth + '">retint</span>(colors)' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: code.ind + code.ind + 'backgrounds.<span style="color:' + code.meth + '">first</span>&amp;.<span style="color:' + code.meth + '">set!</span>' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: code.ind + '<span style="color:' + code.kw + '">end</span>' }
-          Text { textFormat: Text.RichText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
-            text: '<span style="color:' + code.kw + '">end</span>' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: '<font color="' + code.cm + '"># app/models/theme.rb</font>' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: '<font color="' + code.kw + '">class</font> <font color="' + code.kon + '">Theme</font> &lt; <font color="' + code.kon + '">ApplicationRecord</font>' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: code.ind + '<font color="' + code.meth + '">belongs_to</font> <font color="' + code.sym + '">:author</font>' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: code.ind + '<font color="' + code.meth + '">has_many</font> <font color="' + code.sym + '">:backgrounds</font>, <font color="' + code.sym + '">dependent:</font> <font color="' + code.sym + '">:destroy</font>' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: code.ind + '<font color="' + code.meth + '">validates</font> <font color="' + code.sym + '">:name</font>, <font color="' + code.sym + '">presence:</font> <font color="' + code.kw + '">true</font>' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: code.ind + '<font color="' + code.meth + '">scope</font> <font color="' + code.sym + '">:dark</font>, -&gt; { <font color="' + code.meth + '">where</font>(<font color="' + code.sym + '">mode:</font> <font color="' + code.str + '">"dark"</font>) }' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg; text: "&nbsp;" }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: code.ind + '<font color="' + code.kw + '">def</font> <font color="' + code.meth + '">apply!</font>' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: code.ind + code.ind + '<font color="' + code.kon + '">Shell</font>.<font color="' + code.meth + '">retint</font>(colors)' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: code.ind + code.ind + 'backgrounds.<font color="' + code.meth + '">first</font>&amp;.<font color="' + code.meth + '">set!</font>' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: code.ind + '<font color="' + code.kw + '">end</font>' }
+          Text { textFormat: Text.StyledText; font.family: code.ff; font.pixelSize: code.px; color: samples.fg
+            text: '<font color="' + code.kw + '">end</font>' }
         }
       }
       }
@@ -2214,7 +2277,7 @@ Item {
           preferredHighlightEnd: width / 2 + stripArea.cellW / 2
           highlightMoveDuration: root.viewReady && !root.rebuilding ? 160 : 0
           highlightFollowsCurrentItem: true
-          cacheBuffer: stripArea.thumbW * 12
+          cacheBuffer: stripArea.thumbW * 3  // abdo: perf was * 12 (every cached card holds a masked layer)
           reuseItems: true
           boundsBehavior: Flickable.StopAtBounds
           onCurrentIndexChanged: if (!root.rebuilding && root.viewReady && currentIndex !== root.selectedIndex && currentIndex >= 0) root.selectTheme(currentIndex)
@@ -2253,7 +2316,7 @@ Item {
               x: -cell.pad
               width: cell.width + cell.pad * 2
               height: cell.height
-              layer.enabled: cell.selected
+              layer.enabled: false  // abdo: selected-card drop shadow off
               layer.effect: MultiEffect {
                 shadowEnabled: true
                 shadowBlur: 1.0
@@ -2311,14 +2374,43 @@ Item {
                     sourceSize: Qt.size(Math.round(width * panel.dpr), Math.round(height * panel.dpr))
                     visible: status === Image.Ready
                   }
-                  // Neighbours sit under a veil of the candidate's own background,
-                  // so the falling-back is palette-driven like everything else
-                  // here. The palette bar and the name stay above it, legible.
-                  Rectangle {
-                    anchors.fill: parent
-                    color: root.bg
-                    opacity: cell.selected ? 0 : 0.18
-                    Behavior on opacity { NumberAnimation { duration: 140 } }
+                }
+
+                // abdo: perf the veil tracks root.bg, which changes on every step, so inside
+                // cardFill's layer it re-rendered every card's mask pass per step. It now sits
+                // between two masked layers (artwork below, bar + star + name above), drawn as
+                // the mask's own parallelogram, so the stack and the look are unchanged.
+                // Neighbours sit under a veil of the candidate's own background,
+                // so the falling-back is palette-driven like everything else
+                // here. The palette bar and the name stay above it, legible.
+                Shape {
+                  anchors.fill: parent
+                  antialiasing: true
+                  preferredRendererType: Shape.CurveRenderer
+                  opacity: cell.selected ? 0 : 0.18
+                  Behavior on opacity { NumberAnimation { duration: 140 } }
+                  ShapePath {
+                    fillColor: root.bg
+                    strokeColor: "transparent"
+                    startX: stripArea.skew; startY: 0
+                    PathLine { x: card.width; y: 0 }
+                    PathLine { x: card.width - stripArea.skew; y: card.height }
+                    PathLine { x: 0; y: card.height }
+                    PathLine { x: stripArea.skew; y: 0 }
+                  }
+                }
+
+                // abdo: perf second masked layer for what sits above the veil; static per card
+                Item {
+                  id: cardTop
+                  anchors.fill: parent
+                  layer.enabled: true
+                  layer.smooth: true
+                  layer.effect: MultiEffect {
+                    maskEnabled: true
+                    maskSource: cardMask
+                    maskThresholdMin: 0.3
+                    maskSpreadAtMin: 0.3
                   }
                   Row {
                     anchors { left: parent.left; right: parent.right; bottom: parent.bottom }

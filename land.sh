@@ -19,10 +19,19 @@ set -u
 o=$HOME/.local/state/omarchy/current
 readlink -f -- "$o/background" 2>/dev/null || echo
 readlink -f -- "${1:-}" 2>/dev/null || echo
-status=ready
-[[ $(timeout 1 omarchy-shell shell themeIntroBusy 2>/dev/null) == pending ]] && { echo pending; exit 0; }
+# abdo: apply the shell queries run side by side, not one after another: each
+# is a fresh omarchy-shell (~0.1 s, more under a theme switch's load), and the
+# overlay waits on this probe. Same questions, same answer as asking in turn.
+exec {busy}< <(timeout 1 omarchy-shell shell themeIntroBusy 2>/dev/null)
+fds=()
 for d in "$o/next-theme" "$o/theme"; do
   t=$(stat -Lc '%d:%i' -- "$d" 2>/dev/null) || continue
-  [[ $(timeout 1 omarchy-shell shell themeIntroStatus "$t" 2>/dev/null) == pending ]] && { status=pending; break; }
+  exec {fd}< <(timeout 1 omarchy-shell shell themeIntroStatus "$t" 2>/dev/null)
+  fds+=("$fd")
+done
+status=ready
+[[ $(cat <&"$busy") == pending ]] && status=pending
+for fd in "${fds[@]}"; do
+  [[ $(cat <&"$fd") == pending ]] && status=pending
 done
 echo "$status"

@@ -43,8 +43,13 @@ old=$(readlink -f "$ostate/current/background" 2>/dev/null)
 intro_plays() {
   [[ -n $bg && $bg == /* ]] || return 1
   [[ ! -f $ostate/toggles/background-intros-off ]] || return 1
-  [[ $(timeout 2 hyprctl -j getoption animations:enabled 2>/dev/null | jq -r '.bool' 2>/dev/null) == true ]] || return 1
-  [[ -n $(timeout 2 omarchy-theme-bg-boot-intro --resolve-only "$bg" 2>/dev/null) ]]
+  # abdo: apply the resolver runs alongside the hyprctl query rather than after
+  # it; both answers still have to agree, as before.
+  local clip fd
+  exec {fd}< <(timeout 2 omarchy-theme-bg-boot-intro --resolve-only "$bg" 2>/dev/null)
+  [[ $(timeout 2 hyprctl -j getoption animations:enabled 2>/dev/null | jq -r '.bool' 2>/dev/null) == true ]] || { exec {fd}<&-; return 1; }
+  clip=$(cat <&"$fd"); exec {fd}<&-
+  [[ -n $clip ]]
 }
 
 # Is the chosen background the one on screen? The link names a staged copy
